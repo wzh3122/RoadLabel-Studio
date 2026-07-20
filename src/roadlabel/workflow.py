@@ -1,0 +1,349 @@
+"""Small persistent application workflow used by the desktop shell.
+
+The service layer remains the source of the individual domain rules.  This
+module owns the user-visible session so every main-window page works on the
+same project instead of keeping disconnected demo state.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable
+from uuid import uuid4
+
+from PIL import Image
+
+from roadlabel.domain.dto import (
+    AnnotationObjectDTO,
+    DetectionClassDTO,
+    ExportRequestDTO,
+    ReviewStatus,
+)
+from roadlabel.exporters import ExportCoordinator, ExportImage, ExportSnapshot
+
+
+SUPPORTED_IMAGES = {".jpg", ".jpeg", ".png", ".webp"}
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+@dataclass(slots=True)
+class WorkflowImage:
+    id: str
+    path: str
+    file_name: str
+    width: int
+    height: int
+    sha256: str
+    status: str = "imported"
+    review_status: str = "pending"
+    image_class: str = ""
+    image_grade: str = ""
+    image_attributes: dict[str, Any] = field(default_factory=dict)
+    objects: list[dict[str, Any]] = field(default_factory=list)
+    risk_flags: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class WorkflowState:
+    project_name: str = ""
+    project_root: str = ""
+    policy_version: int = 1
+    policy_prompt: str = ""
+    classes: list[dict[str, Any]] = field(default_factory=list)
+    images: list[WorkflowImage] = field(default_factory=list)
+    review_history: list[dict[str, Any]] = field(default_factory=list)
+
+    STATE_FILE = ".roadlabel-workflow.json"
+    PROJECT_DIRS = ("images", "thumbnails", "model_responses", "recovery", "exports", "logs")
+
+    def __post_init__(self) -> None:
+        if not self.classes:
+            self.classes = [
+                {"class_id": 0, "name": "crack", "display_name": "裂缝", "enabled": True, "attributes": []},
+                {"class_id": 1, "name": "pothole", "display_name": "坑槽", "enabled": True, "attributes": []},
+                {"class_id": 2, "name": "traffic_sign", "display_name": "交通标志牌", "enabled": True, "attributes": []},
+                {"class_id": 3, "name": "manhole_cover", "display_name": "井盖", "enabled": True, "attributes": []},
+                {"class_id": 4, "name": "road_marking", "display_name": "道路标线", "enabled": True, "attributes": []},
+                {"class_id": 5, "name": "guardrail", "display_name": "护栏", "enabled": True, "attributes": []},
+            ]
+
+    @property
+    def is_open(self) -> bool:
+        return bool(self.project_root)
+
+    @property
+    def state_path(self) -> Path:
+        if not self.is_open:
+            raise RuntimeError("尚未打开项目；请先在工作台创建或打开项目")
+        return Path(self.project_root) / self.STATE_FILE
+
+    def create_project(self, parent: str, name: str) -> None:
+        clean = name.strip()
+        if not clean or any(char in clean for char in '<>:"/\\|?*'):
+            raise ValueError("项目名称为空或包含 Windows 禁用字符")
+        parent_path = Path(parent).expanduser().resolve()
+        if not parent_path.is_dir():
+            raise ValueError("父目录不存在；请选择已有目录")
+        root = parent_path / clean
+        if root.exists():
+            raise FileExistsError("项目目录已存在；请更换名称或打开已有项目")
+        root.mkdir()
+        try:
+            for name_ in self.PROJECT_DIRS:
+                (root / name_).mkdir()
+            self.project_name = clean
+            self.project_root = str(root)
+            self.images.clear()
+            self.review_history.clear()
+            self.save()
+        except Exception:
+            shutil.rmtree(root, ignore_errors=True)
+            self.project_name = self.project_root = ""
+            raise
+
+    @classmethod
+    def open_project(cls, root: str) -> "WorkflowState":
+        path = Path(root).expanduser().resolve()
+        state_file = path / cls.STATE_FILE
+        if not state_file.is_file():
+            raise ValueError("项目状态文件缺失；请选择 RoadLabel Studio 项目目录")
+        try:
+            payload = json.loads(state_file.read_text(encoding="utf-8"))
+            payload["images"] = [WorkflowImage(**item) for item in payload.get("images", [])]
+            state = cls(**payload)
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+            raise ValueError("项目状态损坏；请从备份恢复或检查文件权限") from exc
+        state.project_root = str(path)
+        return state
+
+    def save(self) -> None:
+        payload = asdict(self)
+        target = self.state_path
+        temporary = target.with_suffix(".tmp")
+        temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary.replace(target)
+
+    def import_images(self, sources: Iterable[str], *, recursive: bool = True) -> tuple[int, list[dict[str, str]]]:
+        self.state_path  # assert project is open
+        candidates: list[Path] = []
+        for source in sources:
+            path = Path(source).expanduser().resolve()
+            if path.is_dir():
+                iterator = path.rglob("*") if recursive else path.glob("*")
+                candidates.extend(item for item in iterator if item.is_file() and item.suffix.lower() in SUPPORTED_IMAGES)
+            elif path.is_file() and path.suffix.lower() in SUPPORTED_IMAGES:
+                candidates.append(path)
+        known = {item.sha256 for item in self.images}
+        errors: list[dict[str, str]] = []
+        added = 0
+        for path in dict.fromkeys(candidates):
+            try:
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                if digest in known:
+                    continue
+                with Image.open(path) as image:
+                    image.load()
+                    width, height = image.size
+                    if width <= 0 or height <= 0:
+                        raise ValueError("empty image")
+                self.images.append(WorkflowImage(uuid4().hex, str(path), path.name, width, height, digest))
+                known.add(digest)
+                added += 1
+            except Exception as exc:
+                errors.append({
+                    "path": str(path),
+                    "location": "图片导入/解码",
+                    "reason": type(exc).__name__,
+                    "suggestion": "确认文件完整且为 JPG、PNG 或 WEBP 后重试",
+                })
+        self.save()
+        return added, errors
+
+    def find_image(self, image_id: str) -> WorkflowImage:
+        try:
+            return next(item for item in self.images if item.id == image_id)
+        except StopIteration as exc:
+            raise KeyError("图片不存在或已被移除") from exc
+
+    def add_annotation(
+        self,
+        image_id: str,
+        class_id: int,
+        bbox: tuple[float, float, float, float],
+        *,
+        attributes: dict[str, Any] | None = None,
+        source: str = "human",
+    ) -> dict[str, Any]:
+        image = self.find_image(image_id)
+        x1, y1, x2, y2 = (float(value) for value in bbox)
+        if not (0 <= x1 < x2 <= image.width and 0 <= y1 < y2 <= image.height):
+            raise ValueError("bbox 越界或面积为零；请在图片范围内重新绘制")
+        category = next((item for item in self.classes if item["class_id"] == class_id), None)
+        if category is None or not category.get("enabled", True):
+            raise ValueError("类别不存在或已禁用；请在策略页启用后重试")
+        obj = {
+            "id": uuid4().hex,
+            "class_id": class_id,
+            "class_name": category["name"],
+            "bbox": [x1, y1, x2, y2],
+            "attributes": dict(attributes or {}),
+            "source": source,
+            "risk_level": "medium" if source == "model" else "low",
+            "review_status": "pending",
+        }
+        image.objects.append(obj)
+        image.review_status = "pending"
+        self._record(image, "create_bbox", None, obj)
+        self.save()
+        return obj
+
+    def update_annotation(self, image_id: str, object_id: str, changes: dict[str, Any]) -> dict[str, Any]:
+        image = self.find_image(image_id)
+        obj = next((item for item in image.objects if item["id"] == object_id), None)
+        if obj is None:
+            raise KeyError("标注框不存在")
+        before = json.loads(json.dumps(obj))
+        if "bbox" in changes:
+            x1, y1, x2, y2 = map(float, changes["bbox"])
+            if not (0 <= x1 < x2 <= image.width and 0 <= y1 < y2 <= image.height):
+                raise ValueError("bbox 越界或面积为零")
+            changes = changes | {"bbox": [x1, y1, x2, y2]}
+        if "class_id" in changes:
+            category = next((item for item in self.classes if item["class_id"] == changes["class_id"]), None)
+            if category is None:
+                raise ValueError("类别不存在")
+            changes = changes | {"class_name": category["name"]}
+        obj.update(changes)
+        obj["source"] = "human"
+        self._record(image, "edit", before, obj)
+        self.save()
+        return obj
+
+    def delete_annotation(self, image_id: str, object_id: str) -> None:
+        image = self.find_image(image_id)
+        index = next((i for i, item in enumerate(image.objects) if item["id"] == object_id), None)
+        if index is None:
+            raise KeyError("标注框不存在")
+        before = image.objects.pop(index)
+        self._record(image, "delete_bbox", before, None)
+        self.save()
+
+    def confirm(self, image_ids: Iterable[str], reason: str = "人工确认") -> int:
+        count = 0
+        for image_id in image_ids:
+            image = self.find_image(image_id)
+            before = image.review_status
+            image.review_status = "confirmed"
+            for obj in image.objects:
+                obj["review_status"] = "confirmed"
+            self._record(image, "confirm", {"review_status": before}, {"review_status": "confirmed"}, reason)
+            count += 1
+        self.save()
+        return count
+
+    def undo(self, image_id: str) -> bool:
+        image = self.find_image(image_id)
+        record = next((item for item in reversed(self.review_history) if item["image_id"] == image_id and item["action"] in {"create_bbox", "edit", "delete_bbox"} and not item.get("undone")), None)
+        if record is None:
+            return False
+        if record["action"] == "create_bbox":
+            object_id = record["after"]["id"]
+            image.objects = [item for item in image.objects if item["id"] != object_id]
+        elif record["action"] == "delete_bbox":
+            image.objects.append(json.loads(json.dumps(record["before"])))
+        else:
+            object_id = record["before"]["id"]
+            index = next(i for i, item in enumerate(image.objects) if item["id"] == object_id)
+            image.objects[index] = json.loads(json.dumps(record["before"]))
+        record["undone"] = True
+        self.save()
+        return True
+
+    def redo(self, image_id: str) -> bool:
+        image = self.find_image(image_id)
+        record = next((item for item in reversed(self.review_history) if item["image_id"] == image_id and item.get("undone")), None)
+        if record is None:
+            return False
+        if record["action"] == "create_bbox":
+            image.objects.append(json.loads(json.dumps(record["after"])))
+        elif record["action"] == "delete_bbox":
+            object_id = record["before"]["id"]
+            image.objects = [item for item in image.objects if item["id"] != object_id]
+        else:
+            object_id = record["after"]["id"]
+            index = next(i for i, item in enumerate(image.objects) if item["id"] == object_id)
+            image.objects[index] = json.loads(json.dumps(record["after"]))
+        record["undone"] = False
+        self.save()
+        return True
+
+    def quality_summary(self) -> dict[str, Any]:
+        objects = [obj for image in self.images for obj in image.objects]
+        invalid = 0
+        for image in self.images:
+            for obj in image.objects:
+                x1, y1, x2, y2 = obj["bbox"]
+                invalid += int(not (0 <= x1 < x2 <= image.width and 0 <= y1 < y2 <= image.height))
+        return {
+            "images": len(self.images),
+            "objects": len(objects),
+            "confirmed": sum(item.review_status == "confirmed" for item in self.images),
+            "pending": sum(item.review_status != "confirmed" for item in self.images),
+            "invalid_bbox": invalid,
+            "class_counts": {
+                category["display_name"]: sum(obj["class_id"] == category["class_id"] for obj in objects)
+                for category in self.classes
+            },
+        }
+
+    def export(self, target: str, formats: set[str] | None = None):
+        confirmed = [item for item in self.images if item.review_status == "confirmed"]
+        if not confirmed:
+            raise ValueError("没有已确认图片；请先在审核页完成人工确认")
+        classes = tuple(DetectionClassDTO(**item) for item in self.classes if item.get("enabled", True))
+        images = []
+        for item in confirmed:
+            objects = tuple(
+                AnnotationObjectDTO(
+                    id=obj["id"], class_ref_id=f"class-{obj['class_id']}",
+                    class_id_snapshot=obj["class_id"], class_name_snapshot=obj["class_name"],
+                    bbox_xyxy=tuple(obj["bbox"]), attributes=obj.get("attributes", {}),
+                    source=obj.get("source", "human"), review_status=ReviewStatus.CONFIRMED,
+                )
+                for obj in item.objects
+            )
+            images.append(ExportImage(
+                id=item.id, source_path=item.path, export_name=item.file_name,
+                width=item.width, height=item.height, sha256=item.sha256,
+                review_status="confirmed", objects=objects,
+                attributes=item.image_attributes,
+            ))
+        request = ExportRequestDTO(
+            target_dir=str(Path(target).resolve()), formats=formats or {"yolo", "voc", "jsonl"},
+            split_ratios=(1, 0, 0), include_statuses={ReviewStatus.CONFIRMED},
+        )
+        return ExportCoordinator().export(ExportSnapshot(
+            project_name=self.project_name,
+            policy_version=f"v{self.policy_version}",
+            classes=classes,
+            images=tuple(images),
+        ), request)
+
+    def _record(self, image: WorkflowImage, action: str, before: Any, after: Any, reason: str = "") -> None:
+        self.review_history.append({
+            "id": uuid4().hex,
+            "image_id": image.id,
+            "action": action,
+            "before": before,
+            "after": json.loads(json.dumps(after)) if after is not None else None,
+            "reason": reason,
+            "created_at": _now(),
+        })
