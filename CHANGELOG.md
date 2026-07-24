@@ -11,3 +11,10 @@
 - Added export options for preview images, ZIP packaging, split ratios, and fixed random seed.
 - Added V2 E2E regression tests.
 
+## V2 QA Update - 2026-07-25
+
+- Added market-informed quality issue queue for pending review, empty annotations, missing files, model risk flags, high-risk objects, low confidence, invalid bbox, unknown/disabled classes, missing grades, and duplicate overlapping boxes.
+- Added QA summary grouped by severity and issue code.
+- Added JSON and CSV QA report export.
+- Added quality page issue table and report export action.
+- Added regression tests for QA issue detection, export, and UI rendering.

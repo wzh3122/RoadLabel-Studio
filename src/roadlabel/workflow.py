@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+import csv
 from collections import Counter
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -412,6 +413,98 @@ class WorkflowState:
             "blocking_issues": ["存在越界或零面积 bbox"] if invalid else [],
         }
 
+    def quality_issues(
+        self,
+        *,
+        duplicate_iou_threshold: float = 0.9,
+        require_image_grade: bool = False,
+        require_object_grade: bool = False,
+    ) -> list[dict[str, Any]]:
+        if not 0 < duplicate_iou_threshold <= 1:
+            raise ValueError("duplicate_iou_threshold must be in (0, 1]")
+        class_by_id = {int(item["class_id"]): item for item in self.classes}
+        issues: list[dict[str, Any]] = []
+        for image in self.images:
+            if image.status == "excluded":
+                continue
+            path = Path(image.path)
+            if not path.is_file():
+                issues.append(self._quality_issue("missing_file", "error", image, None, "图片文件缺失", "重新定位文件或从项目中移除该图片"))
+            if image.review_status != "confirmed":
+                issues.append(self._quality_issue("pending_review", "warning", image, None, "图片尚未人工确认", "进入审核中心确认或驳回"))
+            if not image.objects:
+                issues.append(self._quality_issue("empty_annotation", "warning", image, None, "图片没有目标标注", "确认是否为空样本，或补充标注"))
+            if require_image_grade and not (image.image_grade or image.image_attributes.get("grade")):
+                issues.append(self._quality_issue("missing_image_grade", "warning", image, None, "整图等级缺失", "在标注编辑器或属性面板补充整图等级"))
+            for flag in image.risk_flags:
+                issues.append(self._quality_issue("model_risk_flag", "warning", image, None, f"模型风险标记：{flag}", "人工复核模型原始响应和标注结果"))
+            for obj in image.objects:
+                issue_object = dict(obj)
+                class_id = int(obj.get("class_id", -1))
+                category = class_by_id.get(class_id)
+                if category is None:
+                    issues.append(self._quality_issue("unknown_class", "error", image, issue_object, "目标类别不在当前策略中", "回滚策略或重新指定目标类别"))
+                elif not category.get("enabled", True):
+                    issues.append(self._quality_issue("disabled_class", "warning", image, issue_object, "目标类别已在策略中禁用", "启用类别或迁移该目标到有效类别"))
+                if require_object_grade and not obj.get("attributes", {}).get("grade"):
+                    issues.append(self._quality_issue("missing_object_grade", "warning", image, issue_object, "目标等级缺失", "补充目标属性中的 grade"))
+                if obj.get("risk_level") in {"high", "blocked"}:
+                    issues.append(self._quality_issue("high_risk_object", "warning", image, issue_object, "目标被标记为高风险", "人工复核类别、坐标和属性"))
+                confidence = obj.get("confidence", obj.get("model_confidence"))
+                if isinstance(confidence, (int, float)) and confidence < 0.5:
+                    issues.append(self._quality_issue("low_confidence", "warning", image, issue_object, "模型置信度低于 0.5", "人工复核或重新标注"))
+                try:
+                    x1, y1, x2, y2 = (float(value) for value in obj["bbox"])
+                except (KeyError, TypeError, ValueError):
+                    issues.append(self._quality_issue("malformed_bbox", "error", image, issue_object, "bbox 格式无法解析", "删除或重画该目标框"))
+                    continue
+                if not (0 <= x1 < x2 <= image.width and 0 <= y1 < y2 <= image.height):
+                    issues.append(self._quality_issue("invalid_bbox", "error", image, issue_object, "bbox 越界或面积无效", "将框调整回图片范围内"))
+            for left_index, left in enumerate(image.objects):
+                for right in image.objects[left_index + 1:]:
+                    if left.get("class_id") != right.get("class_id"):
+                        continue
+                    try:
+                        overlap = BBox(*left["bbox"]).iou(BBox(*right["bbox"]))
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    if overlap >= duplicate_iou_threshold:
+                        issues.append(self._quality_issue(
+                            "duplicate_overlap", "warning", image, dict(left),
+                            f"同类目标高度重叠 IoU={overlap:.3f}",
+                            "合并重复框或确认确实存在多个实例",
+                            related_object_id=str(right.get("id", "")),
+                        ))
+        return issues
+
+    def qa_summary(self, **kwargs: Any) -> dict[str, Any]:
+        issues = self.quality_issues(**kwargs)
+        by_severity = Counter(issue["severity"] for issue in issues)
+        by_code = Counter(issue["code"] for issue in issues)
+        blocking = [issue for issue in issues if issue["severity"] == "error"]
+        return {
+            "issue_count": len(issues),
+            "blocking_count": len(blocking),
+            "by_severity": dict(sorted(by_severity.items())),
+            "by_code": dict(sorted(by_code.items())),
+            "issues": issues,
+        }
+
+    def export_qa_report(self, target_dir: str, **kwargs: Any) -> dict[str, str]:
+        target = Path(target_dir).expanduser().resolve()
+        target.mkdir(parents=True, exist_ok=True)
+        summary = self.qa_summary(**kwargs)
+        json_path = target / "qa_report.json"
+        csv_path = target / "qa_issues.csv"
+        json_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        columns = ["code", "severity", "image_id", "file_name", "object_id", "related_object_id", "message", "suggested_action"]
+        with csv_path.open("w", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=columns)
+            writer.writeheader()
+            for issue in summary["issues"]:
+                writer.writerow({column: issue.get(column, "") for column in columns})
+        return {"json": str(json_path), "csv": str(csv_path)}
+
     def export(
         self,
         target: str,
@@ -566,6 +659,28 @@ class WorkflowState:
             "reason": reason,
             "created_at": _now(),
         })
+
+    @staticmethod
+    def _quality_issue(
+        code: str,
+        severity: str,
+        image: WorkflowImage,
+        obj: dict[str, Any] | None,
+        message: str,
+        suggested_action: str,
+        *,
+        related_object_id: str = "",
+    ) -> dict[str, Any]:
+        return {
+            "code": code,
+            "severity": severity,
+            "image_id": image.id,
+            "file_name": image.file_name,
+            "object_id": str((obj or {}).get("id", "")),
+            "related_object_id": related_object_id,
+            "message": message,
+            "suggested_action": suggested_action,
+        }
 
     def _snapshot_policy(self, action: str, reason: str) -> None:
         self.policy_history.append({

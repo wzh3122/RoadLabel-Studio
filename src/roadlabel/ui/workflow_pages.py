@@ -511,11 +511,40 @@ class ReviewPage(StatePage):
 
 class QualityPage(StatePage):
     def __init__(self, state: WorkflowState) -> None:
-        super().__init__(state); self.output = QTextEdit(); self.output.setReadOnly(True); refresh = QPushButton("重新分析"); refresh.clicked.connect(self.refresh)
-        layout = QVBoxLayout(self); layout.addWidget(refresh); layout.addWidget(self.output); self.refresh()
+        super().__init__(state)
+        self.output = QTextEdit(); self.output.setReadOnly(True)
+        self.issue_table = QTableWidget(0, 6)
+        self.issue_table.setHorizontalHeaderLabels(["级别", "问题", "图片", "目标", "说明", "建议"])
+        self.issue_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
+        refresh = QPushButton("重新分析"); export = QPushButton("导出 QA 报告")
+        refresh.clicked.connect(self.refresh); export.clicked.connect(self._export)
+        actions = QHBoxLayout(); actions.addWidget(refresh); actions.addWidget(export); actions.addStretch()
+        layout = QVBoxLayout(self); layout.addLayout(actions); layout.addWidget(self.output); layout.addWidget(self.issue_table)
+        self.refresh()
 
     def refresh(self) -> None:
-        if hasattr(self, "output"): self.output.setPlainText(json.dumps(self.state.quality_summary(), ensure_ascii=False, indent=2))
+        if not hasattr(self, "output"):
+            return
+        summary = self.state.quality_summary()
+        qa = self.state.qa_summary(require_image_grade=False, require_object_grade=False)
+        self.output.setPlainText(json.dumps({"quality": summary, "qa": {key: value for key, value in qa.items() if key != "issues"}}, ensure_ascii=False, indent=2))
+        self.issue_table.setRowCount(0)
+        for issue in qa["issues"]:
+            row = self.issue_table.rowCount(); self.issue_table.insertRow(row)
+            values = [issue["severity"], issue["code"], issue["file_name"], issue["object_id"], issue["message"], issue["suggested_action"]]
+            for col, value in enumerate(values):
+                self.issue_table.setItem(row, col, QTableWidgetItem(str(value)))
+
+    def _export(self) -> None:
+        path = QFileDialog.getExistingDirectory(self, "选择 QA 报告导出目录")
+        if not path:
+            return
+        try:
+            result = self.state.export_qa_report(path)
+        except Exception as exc:
+            _error(self, "质量分析/导出 QA 报告", exc, "选择可写目录后重试")
+            return
+        QMessageBox.information(self, "QA 报告已导出", json.dumps(result, ensure_ascii=False, indent=2))
 
 
 class ExportPage(StatePage):
