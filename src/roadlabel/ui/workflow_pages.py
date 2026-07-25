@@ -98,31 +98,46 @@ class ImagesPage(StatePage):
         super().__init__(state)
         self.search = QLineEdit(); self.search.setPlaceholderText("按文件名搜索")
         self.filter = QComboBox(); self.filter.addItems(["全部", "待审核", "已确认", "已排除"])
+        self.class_filter = QComboBox()
+        self.grade_filter = QLineEdit(); self.grade_filter.setPlaceholderText("整图等级")
+        self.risk_filter = QCheckBox("仅高风险")
         files = QPushButton("导入图片"); folder = QPushButton("导入文件夹")
-        exclude = QPushButton("批量排除"); restore = QPushButton("批量恢复")
+        exclude = QPushButton("批量排除"); restore = QPushButton("批量恢复"); reannotate = QPushButton("批量重新标注")
         files.clicked.connect(self._files); folder.clicked.connect(self._folder)
         exclude.clicked.connect(lambda: self._set_status("excluded")); restore.clicked.connect(lambda: self._set_status("imported"))
+        reannotate.clicked.connect(self._reannotate)
         self.search.textChanged.connect(self.refresh); self.filter.currentTextChanged.connect(self.refresh)
+        self.class_filter.currentTextChanged.connect(self.refresh); self.grade_filter.textChanged.connect(self.refresh); self.risk_filter.stateChanged.connect(self.refresh)
         bar = QHBoxLayout()
-        for widget in (files, folder, exclude, restore, self.search, self.filter): bar.addWidget(widget)
-        self.table = QTableWidget(0, 6)
-        self.table.setHorizontalHeaderLabels(["选择", "缩略图", "文件名", "尺寸", "状态", "审核"])
+        for widget in (files, folder, exclude, restore, reannotate, self.search, self.filter, self.class_filter, self.grade_filter, self.risk_filter): bar.addWidget(widget)
+        self.table = QTableWidget(0, 8)
+        self.table.setHorizontalHeaderLabels(["选择", "缩略图", "文件名", "尺寸", "状态", "审核", "等级", "风险"])
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         layout = QVBoxLayout(self); layout.addLayout(bar); layout.addWidget(self.table)
+        self.refresh()
 
     def refresh(self) -> None:
         if not hasattr(self, "table"):
             return
-        query = self.search.text().casefold()
         mode = self.filter.currentText()
-        rows = []
-        for image in self.state.images:
-            if query not in image.file_name.casefold(): continue
-            if mode == "待审核" and image.review_status == "confirmed": continue
-            if mode == "已确认" and image.review_status != "confirmed": continue
-            if mode == "已排除" and image.status != "excluded": continue
-            rows.append(image)
+        class_id = self.class_filter.currentData()
+        rows = self.state.query_images(
+            text=self.search.text(),
+            status="excluded" if mode == "已排除" else None,
+            review_status="pending" if mode == "待审核" else "confirmed" if mode == "已确认" else None,
+            class_ids={int(class_id)} if class_id is not None else None,
+            image_grade=self.grade_filter.text().strip() or None,
+            has_risk=True if self.risk_filter.isChecked() else None,
+        )
+        current_class = self.class_filter.currentData()
+        self.class_filter.blockSignals(True)
+        self.class_filter.clear(); self.class_filter.addItem("全部类别", None)
+        for category in self.state.classes:
+            self.class_filter.addItem(category["display_name"], category["class_id"])
+        index = self.class_filter.findData(current_class)
+        self.class_filter.setCurrentIndex(max(0, index))
+        self.class_filter.blockSignals(False)
         self.table.setRowCount(0)
         for image in rows:
             row = self.table.rowCount(); self.table.insertRow(row)
@@ -130,7 +145,8 @@ class ImagesPage(StatePage):
             self.table.setItem(row, 0, choice)
             preview = QLabel(); preview.setPixmap(QPixmap(image.path).scaled(96, 64, Qt.KeepAspectRatio, Qt.SmoothTransformation))
             self.table.setCellWidget(row, 1, preview)
-            for col, text in ((2, image.file_name), (3, f"{image.width}×{image.height}"), (4, image.status), (5, image.review_status)):
+            risk = ",".join(image.risk_flags) or max((obj.get("risk_level", "low") for obj in image.objects), default="low")
+            for col, text in ((2, image.file_name), (3, f"{image.width}×{image.height}"), (4, image.status), (5, image.review_status), (6, image.image_grade), (7, risk)):
                 self.table.setItem(row, col, QTableWidgetItem(text))
         self.table.resizeRowsToContents()
 
@@ -162,6 +178,15 @@ class ImagesPage(StatePage):
         if self.state.is_open: self.state.save()
         self.refresh(); self.changed.emit()
 
+    def _reannotate(self) -> None:
+        ids = self._selected()
+        if not ids:
+            QMessageBox.warning(self, "未选择", "请选择需要重新标注的图片。")
+            return
+        result = self.state.batch_reannotate(ids)
+        self.refresh(); self.changed.emit()
+        QMessageBox.information(self, "已加入重新标注", json.dumps(result, ensure_ascii=False, indent=2))
+
 
 class PolicyPage(StatePage):
     compiled = Signal(object)
@@ -178,7 +203,11 @@ class PolicyPage(StatePage):
         self.table.setHorizontalHeaderLabels(["启用", "ID", "英文名", "显示名", "扩展属性(JSON)"])
         self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
         save = QPushButton("发布新策略版本"); save.clicked.connect(self._save)
-        layout = QVBoxLayout(self); layout.addWidget(QLabel("标注策略与类别")); layout.addWidget(self.prompt); layout.addWidget(generate); layout.addWidget(self.table); layout.addWidget(save)
+        export_json = QPushButton("导出 JSON"); import_json = QPushButton("导入 JSON"); rollback = QPushButton("回滚上一版")
+        export_json.clicked.connect(self._export_json); import_json.clicked.connect(self._import_json); rollback.clicked.connect(self._rollback)
+        actions = QHBoxLayout()
+        for widget in (generate, save, export_json, import_json, rollback): actions.addWidget(widget)
+        layout = QVBoxLayout(self); layout.addWidget(QLabel("标注策略与类别")); layout.addWidget(self.prompt); layout.addLayout(actions); layout.addWidget(self.table)
         self.refresh()
 
     def refresh(self) -> None:
@@ -230,11 +259,43 @@ class PolicyPage(StatePage):
                 })
             if len({item["class_id"] for item in classes}) != len(classes): raise ValueError("类别 ID 重复")
             if len({item["name"] for item in classes}) != len(classes): raise ValueError("类别英文名重复")
-            self.state.classes = classes; self.state.policy_prompt = self.prompt.toPlainText(); self.state.policy_version += 1; self.state.save()
+            self.state.publish_policy(self.prompt.toPlainText(), classes)
         except Exception as exc:
             _error(self, "策略/发布", exc, "修正重复 ID、英文名或属性 JSON 后重试")
             return
         self.changed.emit(); QMessageBox.information(self, "发布成功", f"策略 v{self.state.policy_version} 已保存。")
+
+    def _export_json(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(self, "导出策略 JSON", "policy.json", "JSON (*.json)")
+        if not path:
+            return
+        try:
+            self.state.export_policy_json(path)
+        except Exception as exc:
+            _error(self, "策略/导出 JSON", exc, "选择可写路径后重试")
+
+    def _import_json(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "导入策略 JSON", "", "JSON (*.json)")
+        if not path:
+            return
+        try:
+            self.state.import_policy_json(path)
+        except Exception as exc:
+            _error(self, "策略/导入 JSON", exc, "确认 JSON 包含 classes 且类别 ID 不重复")
+            return
+        self.refresh(); self.changed.emit()
+
+    def _rollback(self) -> None:
+        if len(self.state.policy_history) < 2:
+            QMessageBox.information(self, "无历史版本", "当前没有可回滚的策略版本。")
+            return
+        target = self.state.policy_history[-2]["version"]
+        try:
+            self.state.rollback_policy(target)
+        except Exception as exc:
+            _error(self, "策略/回滚", exc, "确认历史版本仍存在")
+            return
+        self.refresh(); self.changed.emit()
 
     def closeEvent(self, event) -> None:
         self.runner.close(); super().closeEvent(event)
@@ -419,9 +480,11 @@ class ReviewPage(StatePage):
     def __init__(self, state: WorkflowState) -> None:
         super().__init__(state)
         self.table = QTableWidget(0, 5); self.table.setHorizontalHeaderLabels(["选择", "图片", "目标数", "风险", "状态"]); self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        confirm = QPushButton("批量确认"); confirm.clicked.connect(self._confirm)
+        confirm = QPushButton("批量确认"); reject = QPushButton("批量驳回")
+        confirm.clicked.connect(self._confirm); reject.clicked.connect(self._reject)
         self.history = QTextEdit(); self.history.setReadOnly(True)
-        layout = QVBoxLayout(self); layout.addWidget(QLabel("待审核结果与修改历史")); layout.addWidget(self.table); layout.addWidget(confirm); layout.addWidget(self.history)
+        actions = QHBoxLayout(); actions.addWidget(confirm); actions.addWidget(reject); actions.addStretch()
+        layout = QVBoxLayout(self); layout.addWidget(QLabel("待审核结果与修改历史")); layout.addWidget(self.table); layout.addLayout(actions); layout.addWidget(self.history)
         self.refresh()
 
     def refresh(self) -> None:
@@ -440,36 +503,81 @@ class ReviewPage(StatePage):
         if not ids: QMessageBox.warning(self, "未选择", "请选择至少一张待审核图片。"); return
         self.state.confirm(ids); self.refresh(); self.changed.emit()
 
+    def _reject(self) -> None:
+        ids = [self.table.item(row, 0).data(Qt.UserRole) for row in range(self.table.rowCount()) if self.table.item(row, 0).checkState() == Qt.Checked]
+        if not ids: QMessageBox.warning(self, "未选择", "请选择至少一张待审核图片。"); return
+        self.state.reject(ids); self.refresh(); self.changed.emit()
+
 
 class QualityPage(StatePage):
     def __init__(self, state: WorkflowState) -> None:
-        super().__init__(state); self.output = QTextEdit(); self.output.setReadOnly(True); refresh = QPushButton("重新分析"); refresh.clicked.connect(self.refresh)
-        layout = QVBoxLayout(self); layout.addWidget(refresh); layout.addWidget(self.output); self.refresh()
+        super().__init__(state)
+        self.output = QTextEdit(); self.output.setReadOnly(True)
+        self.issue_table = QTableWidget(0, 6)
+        self.issue_table.setHorizontalHeaderLabels(["级别", "问题", "图片", "目标", "说明", "建议"])
+        self.issue_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
+        refresh = QPushButton("重新分析"); export = QPushButton("导出 QA 报告")
+        refresh.clicked.connect(self.refresh); export.clicked.connect(self._export)
+        actions = QHBoxLayout(); actions.addWidget(refresh); actions.addWidget(export); actions.addStretch()
+        layout = QVBoxLayout(self); layout.addLayout(actions); layout.addWidget(self.output); layout.addWidget(self.issue_table)
+        self.refresh()
 
     def refresh(self) -> None:
-        if hasattr(self, "output"): self.output.setPlainText(json.dumps(self.state.quality_summary(), ensure_ascii=False, indent=2))
+        if not hasattr(self, "output"):
+            return
+        summary = self.state.quality_summary()
+        qa = self.state.qa_summary(require_image_grade=False, require_object_grade=False)
+        self.output.setPlainText(json.dumps({"quality": summary, "qa": {key: value for key, value in qa.items() if key != "issues"}}, ensure_ascii=False, indent=2))
+        self.issue_table.setRowCount(0)
+        for issue in qa["issues"]:
+            row = self.issue_table.rowCount(); self.issue_table.insertRow(row)
+            values = [issue["severity"], issue["code"], issue["file_name"], issue["object_id"], issue["message"], issue["suggested_action"]]
+            for col, value in enumerate(values):
+                self.issue_table.setItem(row, col, QTableWidgetItem(str(value)))
+
+    def _export(self) -> None:
+        path = QFileDialog.getExistingDirectory(self, "选择 QA 报告导出目录")
+        if not path:
+            return
+        try:
+            result = self.state.export_qa_report(path)
+        except Exception as exc:
+            _error(self, "质量分析/导出 QA 报告", exc, "选择可写目录后重试")
+            return
+        QMessageBox.information(self, "QA 报告已导出", json.dumps(result, ensure_ascii=False, indent=2))
 
 
 class ExportPage(StatePage):
     def __init__(self, state: WorkflowState) -> None:
         super().__init__(state)
         self.target = QLineEdit(); choose = QPushButton("选择目录"); choose.clicked.connect(self._choose)
-        self.yolo = QCheckBox("YOLO"); self.voc = QCheckBox("VOC XML"); self.jsonl = QCheckBox("JSONL")
+        self.yolo = QCheckBox("YOLO"); self.voc = QCheckBox("VOC XML"); self.jsonl = QCheckBox("JSONL"); self.preview = QCheckBox("预览图"); self.zip = QCheckBox("ZIP")
         for item in (self.yolo, self.voc, self.jsonl): item.setChecked(True)
+        self.train = QSpinBox(); self.train.setRange(0, 100); self.train.setValue(80)
+        self.val = QSpinBox(); self.val.setRange(0, 100); self.val.setValue(10)
+        self.test = QSpinBox(); self.test.setRange(0, 100); self.test.setValue(10)
+        self.seed = QSpinBox(); self.seed.setRange(0, 999999); self.seed.setValue(42)
         run = QPushButton("导出并校验"); run.clicked.connect(self._run); self.result = QTextEdit(); self.result.setReadOnly(True)
         row = QHBoxLayout(); row.addWidget(self.target); row.addWidget(choose)
-        formats = QHBoxLayout(); formats.addWidget(self.yolo); formats.addWidget(self.voc); formats.addWidget(self.jsonl); formats.addStretch()
-        layout = QVBoxLayout(self); layout.addLayout(row); layout.addLayout(formats); layout.addWidget(run); layout.addWidget(self.result)
+        formats = QHBoxLayout()
+        for widget in (self.yolo, self.voc, self.jsonl, self.preview, self.zip): formats.addWidget(widget)
+        formats.addStretch()
+        split = QFormLayout(); split.addRow("train %", self.train); split.addRow("val %", self.val); split.addRow("test %", self.test); split.addRow("随机种子", self.seed)
+        layout = QVBoxLayout(self); layout.addLayout(row); layout.addLayout(formats); layout.addLayout(split); layout.addWidget(run); layout.addWidget(self.result)
 
     def _choose(self) -> None:
         path = QFileDialog.getExistingDirectory(self, "选择导出父目录")
         if path: self.target.setText(str(Path(path) / f"{self.state.project_name or 'roadlabel'}-dataset"))
 
     def _run(self) -> None:
-        formats = {name for checked, name in ((self.yolo.isChecked(), "yolo"), (self.voc.isChecked(), "voc"), (self.jsonl.isChecked(), "jsonl")) if checked}
+        formats = {name for checked, name in ((self.yolo.isChecked(), "yolo"), (self.voc.isChecked(), "voc"), (self.jsonl.isChecked(), "jsonl"), (self.preview.isChecked(), "preview")) if checked}
         try:
             if not formats: raise ValueError("至少选择一种导出格式")
-            report = self.state.export(self.target.text(), formats)
+            total = self.train.value() + self.val.value() + self.test.value()
+            if total <= 0:
+                raise ValueError("划分比例总和必须大于 0")
+            ratios = (self.train.value() / total, self.val.value() / total, self.test.value() / total)
+            report = self.state.export(self.target.text(), formats, split_ratios=ratios, seed=self.seed.value(), create_zip=self.zip.isChecked())
         except Exception as exc:
             _error(self, "导出/生成数据集", exc, "确认已审核数据、目标目录可写且目标尚未存在")
             return
